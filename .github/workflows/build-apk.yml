@@ -1,11 +1,8 @@
-
-name: Build LifeSim Android APK
+name: Build Android APK
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -13,11 +10,11 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build LifeSim APK
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Java 17
@@ -26,40 +23,95 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Check Android project
+      - name: Find project directory
+        shell: bash
         run: |
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f app/src/main/AndroidManifest.xml
+          if [ -f app/build.gradle.kts ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          elif [ -f LifeSimAndroid/app/build.gradle.kts ]; then
+            echo "PROJECT_DIR=LifeSimAndroid" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: Android project not found."
+            find . -maxdepth 4 -name build.gradle.kts
+            exit 1
+          fi
 
-      - name: Generate Gradle wrapper
+      - name: Check Android SDK
         run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-not set}"
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "Android SDK environment variable is missing."
+            exit 1
+          fi
+          test -d "$ANDROID_HOME"
+          echo "Android SDK found."
+
+      - name: Prepare Gradle wrapper
+        working-directory: .
+        run: |
+          cd "$PROJECT_DIR"
           if [ ! -f gradlew ]; then
             gradle wrapper --gradle-version 8.9
           fi
           chmod +x gradlew
 
+      - name: Configure Kotlin serialization
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          root = Path(os.environ["PROJECT_DIR"])
+          root_file = root / "build.gradle.kts"
+          app_file = root / "app/build.gradle.kts"
+
+          root_text = root_file.read_text()
+          plugin = 'id("org.jetbrains.kotlin.plugin.serialization")'
+
+          if plugin not in root_text:
+              needle = 'id("org.jetbrains.kotlin.android") version "2.0.21" apply false'
+              if needle not in root_text:
+                  raise SystemExit("Cannot locate Kotlin plugin declaration.")
+              root_text = root_text.replace(
+                  needle,
+                  needle + '\n    id("org.jetbrains.kotlin.plugin.serialization") version "2.0.21" apply false'
+              )
+              root_file.write_text(root_text)
+
+          app_text = app_file.read_text()
+          if plugin not in app_text:
+              needle = 'id("org.jetbrains.kotlin.android")'
+              if needle not in app_text:
+                  raise SystemExit("Cannot locate app Kotlin plugin.")
+              app_text = app_text.replace(
+                  needle,
+                  needle + '\n    id("org.jetbrains.kotlin.plugin.serialization")',
+                  1
+              )
+              app_file.write_text(app_text)
+
+          print("Kotlin serialization configured.")
+          PY
+
       - name: Build debug APK
-        run: ./gradlew --no-daemon clean assembleDebug --stacktrace
+        run: |
+          cd "$PROJECT_DIR"
+          ./gradlew --no-daemon clean assembleDebug --stacktrace
 
       - name: Verify APK
         run: |
-          test -f app/build/outputs/apk/debug/app-debug.apk
-          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          test -f "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          ls -lh "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LifeSim-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
