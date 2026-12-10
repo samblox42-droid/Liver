@@ -1,17 +1,24 @@
 name: Build LifeSim Android APK
 
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: lifesim-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build LifeSim APK
+    name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -23,123 +30,53 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Extract ZIP if needed
+      - name: Locate Gradle project
         shell: bash
         run: |
-          mkdir -p _unpacked
+          set -euo pipefail
 
-          if [ ! -f app/build.gradle.kts ] &&
-             [ ! -f LifeSimAndroid/app/build.gradle.kts ]; then
-            ZIP_FILE=$(find . -maxdepth 2 -type f \
-              -iname '*.zip' \
-              ! -path './_unpacked/*' | head -n 1)
-
-            if [ -n "$ZIP_FILE" ]; then
-              echo "Extracting: $ZIP_FILE"
-              unzip -o "$ZIP_FILE" -d _unpacked
-            fi
-          fi
-
-      - name: Find Android project
-        shell: bash
-        run: |
-          PROJECT_FILE=$(find . \
+          GRADLEW="$(find . \
             -type f \
-            -path '*/app/build.gradle.kts' \
+            -name gradlew \
             -not -path './.git/*' \
-            -not -path './.gradle/*' \
-            | head -n 1)
+            -print -quit)"
 
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: app/build.gradle.kts not found."
-            echo "Repository files:"
-            find . -maxdepth 4 -type f | head -n 200
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::No gradlew file found in the repository."
+            echo "Check that the Android project and Gradle wrapper are committed."
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$(dirname "$PROJECT_FILE")")
-          PROJECT_DIR=$(realpath "$PROJECT_DIR")
-
-          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
-            echo "ERROR: settings.gradle.kts not found."
-            exit 1
-          fi
+          PROJECT_DIR="$(dirname "$GRADLEW")"
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
 
-      - name: Configure Kotlin serialization
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
+          chmod +x "$GRADLEW"
 
-          root = Path(os.environ["PROJECT_DIR"])
-          root_file = root / "build.gradle.kts"
-          app_file = root / "app/build.gradle.kts"
-
-          root_text = root_file.read_text()
-          plugin = 'id("org.jetbrains.kotlin.plugin.serialization")'
-
-          if plugin not in root_text:
-              needle = 'id("org.jetbrains.kotlin.android") version "2.0.21" apply false'
-              if needle not in root_text:
-                  raise SystemExit("Kotlin plugin declaration not found.")
-              root_text = root_text.replace(
-                  needle,
-                  needle + '\n    id("org.jetbrains.kotlin.plugin.serialization") version "2.0.21" apply false'
-              )
-              root_file.write_text(root_text)
-
-          app_text = app_file.read_text()
-          if plugin not in app_text:
-              needle = 'id("org.jetbrains.kotlin.android")'
-              if needle not in app_text:
-                  raise SystemExit("App Kotlin plugin not found.")
-              app_text = app_text.replace(
-                  needle,
-                  needle + '\n    id("org.jetbrains.kotlin.plugin.serialization")',
-                  1
-              )
-              app_file.write_text(app_text)
-
-          print("Serialization plugin configured.")
-          PY
-
-      - name: Prepare Gradle wrapper
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.9
-          fi
-
-          chmod +x gradlew
+          echo "Gradle wrapper: $GRADLEW"
+          echo "Project directory: $PROJECT_DIR"
+          java -version
 
       - name: Build debug APK
         shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          ./gradlew --no-daemon clean assembleDebug --stacktrace
+          set -euo pipefail
 
-      - name: Verify APK
-        shell: bash
-        run: |
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
-          ls -lh "$APK"
+          cd "$PROJECT_DIR"
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: LifeSim-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          name: LifeSim-Android-APK
+          path: '**/build/outputs/apk/**/*.apk'
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
