@@ -16,78 +16,115 @@ concurrency:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build LifeSim APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK
+      - name: Locate Android project
         shell: bash
         run: |
           set -euo pipefail
 
-          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          echo "Repository contents:"
+          ls -la
 
-          if [ -z "$SDK_PATH" ] || [ ! -d "$SDK_PATH" ]; then
-            echo "::error::Android SDK not found on runner."
-            exit 1
-          fi
+          echo "Searching for Gradle project files..."
 
-          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
-
-          echo "Android SDK found at: $SDK_PATH"
-          ls "$SDK_PATH"
-
-      - name: Locate Gradle project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          GRADLEW="$(find . \
-            -type f \
-            -name gradlew \
+          find . -maxdepth 5 -type f \
+            \( -name 'gradlew' \
+            -o -name 'settings.gradle' \
+            -o -name 'settings.gradle.kts' \
+            -o -name 'build.gradle' \
+            -o -name 'build.gradle.kts' \
+            -o -name 'gradle-wrapper.properties' \) \
             -not -path './.git/*' \
-            -print -quit)"
+            -print
 
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::No gradlew file found."
-            exit 1
+          GRADLEW="$(find . -type f -name gradlew \
+            -not -path './.git/*' -print -quit)"
+
+          if [ -n "$GRADLEW" ]; then
+            PROJECT_DIR="$(dirname "$GRADLEW")"
+            chmod +x "$GRADLEW"
+            echo "BUILD_COMMAND=wrapper" >> "$GITHUB_ENV"
+            echo "GRADLEW_PATH=$GRADLEW" >> "$GITHUB_ENV"
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+            echo "Found Gradle wrapper: $GRADLEW"
+            exit 0
           fi
 
-          PROJECT_DIR="$(dirname "$GRADLEW")"
+          SETTINGS_FILE="$(find . -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path './.git/*' -print -quit)"
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          if [ -n "$SETTINGS_FILE" ]; then
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+            echo "BUILD_COMMAND=system" >> "$GITHUB_ENV"
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+            echo "No wrapper found; will try installed Gradle."
+            exit 0
+          fi
 
-          chmod +x "$GRADLEW"
+          echo "::error::No Gradle project found in the repository."
+          echo "The Android project may be in another repository directory or may not have been uploaded."
+          exit 1
 
-          echo "Project directory: $PROJECT_DIR"
-          java -version
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Build debug APK
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJECT_DIR"
 
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            --info \
-            assembleDebug
+          if [ "$BUILD_COMMAND" = "wrapper" ]; then
+            "$GITHUB_WORKSPACE/$GRADLEW_PATH" \
+              --no-daemon \
+              --stacktrace \
+              assembleDebug
+          else
+            sudo apt-get update
+            sudo apt-get install -y gradle
+            gradle --no-daemon --stacktrace assembleDebug
+          fi
+
+      - name: Find APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find "$PROJECT_DIR" -type f -name '*.apk' -print
+
+          if ! find "$PROJECT_DIR" -type f -name '*.apk' \
+            -print -quit | grep -q .; then
+            echo "::error::Build finished without producing an APK."
+            exit 1
+          fi
 
       - name: Upload APK
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: LifeSim-Android-APK
